@@ -14,3 +14,35 @@ test -z "$(buscar -q 'ext:docx')"
 test "$(buscar -q documentos)" = "$t/Documentos"
 test "$(buscar | wc -l)" -eq 4
 echo '7 verificações passaram.'
+truncate -s 1024 "$t/Documentos/Relatório Final.PDF"
+touch -d '2025-02-28 12:00 UTC' "$t/Documentos/Relatório Final.PDF"
+pdf="$t/Documentos/Relatório Final.PDF"
+test "$(buscar -q 'size:>=1kib size:<2kb')" = "$pdf"
+test "$(buscar -q 'dm:2025-02-28 ext:pdf')" = "$pdf"
+test -z "$(buscar -q 'dm:2025-02-29')"
+test "$(buscar -q 'path:documentos ext:pdf;odt')" = "$pdf"
+test "$(buscar -q 'relat* !ext:txt')" = "$pdf"
+test "$(buscar -q 'folder:doc | file:*.pdf' | wc -l)" -eq 2
+test -z "$(buscar -q 'size:10000000tb')"
+test "$(buscar -q 'file:relatori?.txt')" = "$t/Relatorio.txt"
+test "$(buscar -q 'dm:>=2025-02-01 dm:<2025-03-01 ext:pdf')" = "$pdf"
+echo '9 verificações adicionais passaram.'
+test "$(buscar --regex -q '^relat(or|ad)io (final|novo)\.pdf$')" = "$pdf"
+test "$(buscar -q 'regex:^[a-z]+\.txt$')" = "$t/Relatorio.txt"
+test "$(buscar --path -q 'documentos/relatorio')" = "$pdf"
+test -z "$(buscar --case -q 'relatorio')"
+test -z "$(buscar --exclude=Documentos -q ext:pdf)"
+test "$(buscar --sort=-size -q 'file:relatorio' | head -1)" = "$pdf"
+if buscar --regex -q '[a-z' 2>/dev/null; then exit 1; fi
+mkdir "$t/lote"
+i=3200
+while [ "$i" -gt 0 ]; do
+    : > "$t/lote/registro-$i.bin"
+    i=$((i-1))
+done
+buscar -q ext:bin > "$t/normal"
+LC_ALL=C sort -r "$t/normal" > "$t/esperado"
+buscar --sort=-name -q ext:bin > "$t/ordenado"
+cmp "$t/esperado" "$t/ordenado"
+test "$(buscar -q 'regex:^registro-\d+\.bin$' | wc -l)" -eq 3200
+echo '9 verificações de regex, exclusão e ordenação passaram.'
