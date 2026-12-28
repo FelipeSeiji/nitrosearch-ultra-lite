@@ -282,7 +282,7 @@ impl X {
             ],
             &[],
         );
-        let name = b"NitroSearch Micro";
+        let name = b"NitroSearch Ultra Lite";
         x.request(18, &[w, 39, 31, 8, name.len() as u32], name);
         x.request(45, &[w + 2, 4], b"9x15");
         x.request(55, &[w + 1, w, 1 << 14, w + 2], &[]);
@@ -661,7 +661,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             b"--help" => {
                 send(
                     1,
-                    b"nitrosearch-micro [--cli] [--hidden] [-q 'termos ext:pdf'] [pasta]\n",
+                    b"nitrosearch-ultra-lite [--cli] [--hidden] [-q 'termos ext:pdf'] [pasta]\n",
                 );
                 quit(0)
             }
@@ -713,7 +713,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             x.label(
                 20,
                 38,
-                b"NitroSearch Micro   /   Lendo pastas...",
+                b"NitroSearch Ultra Lite   /   Lendo pastas...",
                 GREEN,
                 50,
             );
@@ -744,14 +744,14 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
         x.rect(0, 0, width, height, BG);
         x.rect(16, 14, 4, 17, GREEN);
         x.label(30, 28, b"NitroSearch", FG, 12);
-        x.label(146, 28, b"MICRO", GREEN, 6);
+        x.label(146, 28, b"ULTRA LITE", GREEN, 10);
         label(
             &mut x,
-            220,
+            256,
             28,
             &s.path[..s.root],
             DIM,
-            width.saturating_sub(370) / 9,
+            width.saturating_sub(406) / 9,
         );
         let right = width.max(160);
         x.rect(right - 138, 9, 122, 27, BAR);

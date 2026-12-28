@@ -5,7 +5,7 @@ trap 'rm -rf "$t"' EXIT
 mkdir "$t/Documentos" "$t/.cache"
 touch "$t/Documentos/Relatório Final.PDF" "$t/Relatorio.txt" "$t/.cache/dado.pdf"
 ln -s "$t" "$t/voltar"
-buscar(){ ./nitrosearch-micro --cli "$@" "$t"; }
+buscar(){ ./nitrosearch-ultra-lite --cli "$@" "$t"; }
 test "$(buscar -q 'final relatorio')" = "$t/Documentos/Relatório Final.PDF"
 test "$(buscar -q 'ext:PDF')" = "$t/Documentos/Relatório Final.PDF"
 test "$(buscar -q 'RELATÓRIO' | wc -l)" -eq 2
