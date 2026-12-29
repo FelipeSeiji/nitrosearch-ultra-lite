@@ -1,10 +1,18 @@
 #![no_std]
 #![no_main]
+mod actions;
+mod calendar;
 mod clipboard;
+mod expr;
+mod jobs;
 mod menu;
+mod mime;
+mod options;
 mod order;
+mod patch;
 mod pattern;
 mod query;
+mod roots;
 mod storage;
 use core::{
     arch::{asm, global_asm},
@@ -162,6 +170,9 @@ fn auth(mut b: &[u8], num: &[u8]) -> Option<[u8; 16]> {
     None
 }
 struct X {
+    light: bool,
+    root: u32,
+    wm: u32,
     fd: usize,
     w: u32,
     g: u32,
@@ -189,7 +200,12 @@ impl X {
         send(self.fd, &self.buf[..self.used]);
         self.used = 0;
     }
-    fn connect(e: *const *const i8, scratch: &mut [u8], clip: &mut clipboard::Clip) -> Self {
+    fn connect(
+        e: *const *const i8,
+        scratch: &mut [u8],
+        clip: &mut clipboard::Clip,
+        dims: (usize, usize),
+    ) -> Self {
         let display = z(env(e, b"DISPLAY="));
         let Some(tail) = display.strip_prefix(b":") else {
             die(b"Use DISPLAY=:N local\n")
@@ -252,6 +268,9 @@ impl X {
             rest -= n
         }
         let mut x = X {
+            light: false,
+            root,
+            wm: 0,
             fd,
             w,
             g: w + 1,
@@ -274,18 +293,22 @@ impl X {
             ]
         }
         clip.init(&mut x);
+        x.request(16, &[15], b"WM_CHANGE_STATE");
+        x.flush();
+        exact(fd, &mut scratch[..32]);
+        x.wm = long(scratch, 8);
         x.request(
             1,
             &[
                 w,
                 root,
                 0,
-                pair(800, 510),
+                pair(dims.0, dims.1),
                 pair(0, 1),
                 0,
                 2 | 2048,
                 BG,
-                1 | 4 | 8 | 256 | 32768 | 131072,
+                1 | 4 | 8 | 64 | 256 | 32768 | 131072,
             ],
             &[],
         );
@@ -296,7 +319,39 @@ impl X {
         x.request(8, &[w], &[]);
         x
     }
+    fn minimize(&mut self) {
+        self.request(
+            25,
+            &[
+                self.root,
+                0x180000,
+                33 | (32 << 8),
+                self.w,
+                self.wm,
+                3,
+                0,
+                0,
+                0,
+                0,
+            ],
+            &[],
+        )
+    }
     fn color(&mut self, c: u32) {
+        let c = if self.light {
+            match c {
+                BG => 0xf7fafc,
+                BAR => 0xe1e8ef,
+                FG => 0x132638,
+                DIM => 0x425466,
+                GREEN => 0x00695c,
+                0x28444b | 0x2b4851 => 0xbce8dd,
+                0x1a2934 => 0xe1e8ef,
+                _ => c,
+            }
+        } else {
+            c
+        };
         self.request(56, &[self.g, 4, c], &[])
     }
     fn rect(&mut self, a: usize, b: usize, w: usize, h: usize, c: u32) {
@@ -426,6 +481,7 @@ fn convert(s: &[u8], out: &mut [u8], fold: bool) -> usize {
                 'ñ' | 'Ñ' => 110,
                 _ if c.is_ascii() => c.to_ascii_lowercase() as u8,
                 _ => {
+                    let c = c.to_lowercase().next().unwrap_or(c);
                     if n + c.len_utf8() > out.len() {
                         break;
                     }
@@ -467,11 +523,16 @@ struct Search {
     regex: bool,
     use_re: bool,
     invalid: bool,
-    pattern: pattern::Pattern,
+    pattern: expr::Program,
     watch: storage::Watch,
     selection: clipboard::Selection,
     clip: clipboard::Clip,
     exclude: [u8; 1024],
+    extra: [u8; 2048],
+    part: u8,
+    shallow: bool,
+    onefs: bool,
+    device: u64,
 }
 static mut SEARCH: Search = Search {
     path: [0; 4096],
@@ -495,8 +556,13 @@ static mut SEARCH: Search = Search {
     regex: false,
     use_re: false,
     invalid: false,
-    pattern: pattern::Pattern::new(),
+    pattern: expr::Program::new(),
     watch: storage::Watch {
+        ids: [0; 512],
+        offsets: [0; 512],
+        dirty: 0,
+        full: false,
+        fan: false,
         fd: 0,
         count: 0,
         partial: false,
@@ -505,57 +571,58 @@ static mut SEARCH: Search = Search {
     selection: clipboard::Selection::new(),
     clip: clipboard::Clip::new(),
     exclude: [0; 1024],
+    extra: [0; 2048],
+    part: 0,
+    shallow: false,
+    onefs: false,
+    device: 0,
 };
 impl Search {
-    fn prepare(&mut self, input: &[u8]) {
+    fn prepare(&mut self, input: &[u8], cfg: &options::Settings) {
         self.query.fill(0);
-        let raw = z(input);
-        if self.case {
-            put(&mut self.query, raw)
-        } else {
-            convert(raw, &mut self.query, true);
+        let mut raw = z(input);
+        let mut expanded = [0; 1024];
+        for id in 4..12 {
+            let m = cfg.slot(id);
+            if let Some(i) = m.iter().position(|&c| c == 61) {
+                if raw.starts_with(&m[..i]) && raw.get(i) == Some(&58) {
+                    let v = &m[i + 1..];
+                    let tail = &raw[i + 1..];
+                    if v.len() + tail.len() + 3 >= 1024 {
+                        self.invalid = true;
+                        return;
+                    }
+                    expanded[0] = 40;
+                    put(&mut expanded[1..], v);
+                    put(&mut expanded[1 + v.len()..], b") ");
+                    put(&mut expanded[3 + v.len()..], tail);
+                    raw = z(&expanded);
+                    break;
+                }
+            }
         }
-        let q = z(&self.query);
-        self.use_re = self.regex || q.starts_with(b"regex:");
-        self.invalid = self.use_re && !self.pattern.compile(q.strip_prefix(b"regex:").unwrap_or(q))
+        put(&mut self.query, raw);
+        self.use_re = self.regex || raw.starts_with(b"regex:");
+        self.invalid = !self.pattern.compile(
+            raw,
+            self.case
+                || cfg.on(options::AUTOCASE)
+                    && raw.split(|&c| c == 32).any(|v| {
+                        !matches!(v, b"AND" | b"OR" | b"NOT")
+                            && v.iter().any(u8::is_ascii_uppercase)
+                    }),
+            self.path_mode || cfg.on(options::AUTOPATH) && raw.contains(&47),
+            self.regex,
+        )
     }
     fn accept(&mut self, base: usize, name: &[u8], k: u8, bytes: u64, modified: i64) {
-        if self.invalid || self.filter != 0 && self.filter != k {
+        if self.invalid
+            || (self.filter != 0 && self.filter != k)
+            || !self
+                .pattern
+                .matches(&self.path[..base], name, k == 1, bytes, modified)
+        {
             return;
-        }
-        if self.query[0] != 0 {
-            let mut norm = [0; 4096];
-            let mut len = 0;
-            if self.path_mode {
-                if self.case {
-                    norm[..base].copy_from_slice(&self.path[..base]);
-                    len = base
-                } else {
-                    len = convert(&self.path[..base], &mut norm, true)
-                }
-            }
-            if self.case {
-                norm[len..len + name.len()].copy_from_slice(name);
-                len += name.len()
-            } else {
-                len += convert(name, &mut norm[len..], true)
-            }
-            let text = &norm[..len];
-            if self.use_re {
-                if !self.pattern.matches(text) {
-                    return;
-                }
-            } else if !(query::Entry {
-                name: text,
-                dir: &self.path[..base],
-                folder: k == 1,
-                bytes,
-                modified,
-            })
-            .matches(z(&self.query))
-            {
-                return;
-            }
         }
         let pos = self.hits;
         self.hits += 1;
@@ -621,7 +688,9 @@ impl Search {
     }
     fn walk(&mut self, fd: usize, depth: usize, base: usize, idx: &mut Index) {
         self.path[base] = 0;
-        self.watch.add(&self.path[..=base]);
+        if !self.shallow {
+            self.watch.add(&self.path[..=base], idx);
+        }
         let mut buf = [0u8; 512];
         loop {
             let len = sys(217, fd, buf.as_mut_ptr() as usize, buf.len());
@@ -637,9 +706,6 @@ impl Search {
                 off += word(entry, 16);
                 let name = z(&entry[19..]);
                 if storage::ignore(name)
-                    || z(&self.exclude)
-                        .split(|&b| b == 59)
-                        .any(|item| item == name)
                     || name == b"."
                     || name == b".."
                     || (!self.hidden && name[0] == 46)
@@ -650,6 +716,9 @@ impl Search {
                     self.errors += 1;
                     continue;
                 }
+                if self.exclude[0] != 0 && self.exclude_match(name, base) {
+                    continue;
+                }
                 // Linux x86_64 struct stat: mode, size, mtime. Do not follow symlinks.
                 let mut stat = [0u64; 18];
                 if call(262, fd, p(&entry[19..]), stat.as_mut_ptr() as usize, 256, 0) != 0 {
@@ -657,6 +726,9 @@ impl Search {
                     continue;
                 }
                 let folder = stat[3] & 0xf000 == 0x4000;
+                if self.shallow && folder || self.onefs && stat[0] != self.device {
+                    continue;
+                }
                 let bytes = stat[6];
                 let modified = stat[11] as i64;
                 let k = if folder { 1 } else { kind(name) };
@@ -701,10 +773,17 @@ impl Search {
             sys(8, idx.fd, 0, 0);
             idx.at = 0;
         }
+        if self.extra[0] != 0 {
+            self.root_list(idx);
+            return;
+        }
         let fd = sys(2, p(b".\0"), 65536, 0);
         if fd < 0 {
             die(b"Pasta inacessivel\n")
         }
+        let mut st = [0u64; 18];
+        sys(5, fd as usize, st.as_mut_ptr() as usize, 0);
+        self.device = st[0];
         self.walk(fd as usize, 0, self.root, idx);
         sys(3, fd as usize, 0, 0);
         if !self.cli {
@@ -717,9 +796,20 @@ impl Search {
         sys(8, idx.fd, 0, 0);
         self.hits = 0;
         self.top = top;
+        let original = self.path;
+        let mut floor = self.root;
         let mut base = self.root;
         let mut name = [0; 256];
+        let mut ordinal = 0;
         while let Some(len) = idx.byte() {
+            if len == 0 && base == floor {
+                floor = u16::from_le_bytes([idx.byte().unwrap(), idx.byte().unwrap()]) as usize;
+                base = floor;
+                for b in &mut self.path[..base] {
+                    *b = idx.byte().unwrap()
+                }
+                continue;
+            }
             if len == 0 {
                 base = self.path[..base - 1]
                     .iter()
@@ -736,7 +826,13 @@ impl Search {
             for b in s.iter_mut() {
                 *b = idx.byte().unwrap()
             }
-            self.accept(base, s, k, bytes, modified);
+            if self.part == 1 && ordinal >= self.total / 2 {
+                break;
+            }
+            if self.part != 2 || ordinal >= self.total / 2 {
+                self.accept(base, s, k, bytes, modified)
+            }
+            ordinal += 1;
             if k == 1 {
                 put(&mut self.path[base..], s);
                 base += s.len();
@@ -744,6 +840,7 @@ impl Search {
                 base += 1
             }
         }
+        self.path = original;
     }
 }
 const TABS: [&[u8]; 7] = [
@@ -785,22 +882,27 @@ fn date(ts: i64) -> [u8; 10] {
     }
     out
 }
-fn length(n: u64, buf: &mut [u8; 16]) -> &[u8] {
+fn length(binary: bool, n: u64, buf: &mut [u8; 16]) -> &[u8] {
     let mut u = 0;
     let mut v = n;
-    while v >= 1024 && u < 6 {
+    let factor = if binary { 1024 } else { 1000 };
+    while v >= factor && u < 6 {
         u += 1;
-        v /= 1024
+        v /= factor
     }
-    let unit = [
-        b"B".as_slice(),
-        b"KiB",
-        b"MiB",
-        b"GiB",
-        b"TiB",
-        b"PiB",
-        b"EiB",
-    ][u];
+    let unit = if !binary {
+        [b"B".as_slice(), b"kB", b"MB", b"GB", b"TB", b"PB", b"EB"][u]
+    } else {
+        [
+            b"B".as_slice(),
+            b"KiB",
+            b"MiB",
+            b"GiB",
+            b"TiB",
+            b"PiB",
+            b"EiB",
+        ][u]
+    };
     let mut tmp = [0; 16];
     let d = number(v as usize, &mut tmp);
     buf[..d.len()].copy_from_slice(d);
@@ -819,10 +921,32 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
     let mut q = false;
     let mut persist = true;
     let mut monitor = true;
+    let mut interval = 60usize;
+    let mut fan = false;
     let mut status = true;
     let mut filters = true;
     let mut button = false;
     let mut extension = false;
+    let prefs = argc == 1;
+    let mut cfg = options::Settings::new(if prefs { dir } else { b"" });
+    if prefs {
+        cfg.apply(s);
+        interval = cfg.clock();
+        fan = cfg.on(options::FAN);
+        status = cfg.on(20);
+        filters = cfg.on(21);
+        persist = cfg.on(22);
+        monitor = cfg.on(23);
+        button = cfg.on(24);
+        s.hidden = cfg.on(25);
+        s.case = cfg.on(26);
+        s.path_mode = cfg.on(27);
+        s.regex = cfg.on(28);
+        extension = cfg.on(68);
+        if cfg.on(options::RESTORE) {
+            s.sort = cfg.data[30] as i8
+        }
+    }
     let cache = storage::path(env(e, b"HOME="));
     for j in 0..argc - 1 {
         let a = CStr::from_ptr(*stack.add(2 + j) as *const i8).to_bytes_with_nul();
@@ -835,6 +959,12 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             continue;
         }
         match z(a) {
+            b"--one-file-system" => s.onefs = true,
+            b"--fanotify" => fan = true,
+            t if t.starts_with(b"--interval=") => {
+                interval = query::number(&t[11..]).unwrap_or(60).clamp(2, 86400) as usize
+            }
+            t if t.starts_with(b"--roots=") && t.len() < 2056 => put(&mut s.extra, &t[8..]),
             b"--private" => persist = false,
             b"--no-watch" => monitor = false,
             b"--regex" => s.regex = true,
@@ -849,6 +979,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                     b"size" => 3,
                     b"date" => 4,
                     b"ext" => 5,
+                    b"type" => 6,
                     _ => quit(2),
                 };
                 if v.starts_with(b"-") {
@@ -861,7 +992,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             b"--help" => {
                 send(
                     1,
-                    b"nitrosearch-ultra-lite [--cli] [--hidden] [--private] [--no-watch] [--case] [--path] [--regex] [--exclude='a;b'] [--sort=[-]name|path|size|date|ext] [-q 'termos ext:pdf'] [pasta]\n",
+                    b"nitrosearch-ultra-lite [--cli] [--hidden] [--private] [--no-watch] [--case] [--path] [--regex] [--roots='/a;/b|local'] [--one-file-system] [--interval=N] [--fanotify] [--exclude='a;b'] [--sort=[-]name|path|size|date|ext|type] [-q 'termos ext:pdf'] [pasta]\n",
                 );
                 quit(0)
             }
@@ -880,8 +1011,9 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
         s.path[s.root] = 47;
         s.root += 1
     }
-    s.prepare(&input);
-    if s.exclude[0] != 0 {
+    mime::init();
+    s.prepare(&input, &cfg);
+    if !prefs && (s.exclude[0] != 0 || s.extra[0] != 0 || s.onefs) {
         persist = false
     }
     let mut idx = Index {
@@ -892,7 +1024,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
     };
     if s.cli {
         if s.invalid {
-            die(b"Regex invalida ou muito longa\n")
+            die(b"Consulta invalida ou muito longa\n")
         }
         let ptr = addr_of_mut!(order::SORT);
         if s.sort != 0 {
@@ -913,61 +1045,116 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
         die(b"Precisa de O_TMPFILE em /var/tmp\n")
     }
     idx.fd = file as usize;
-    let mut x = X::connect(e, &mut idx.buf, &mut s.clip);
-    let (mut width, mut height, mut sel, mut top) = (800usize, 510usize, 0usize, 0usize);
-    let cached = persist && storage::load(&cache, s, &mut idx);
+    let mut x = X::connect(e, &mut idx.buf, &mut s.clip, cfg.dims());
+    let (mut width, mut height, mut sel, mut top) = (cfg.dims().0, cfg.dims().1, 0usize, 0usize);
+    let cached = persist
+        && s.exclude[0] == 0
+        && s.extra[0] == 0
+        && !s.onefs
+        && storage::load(&cache, s, &mut idx);
     let mut reload = !cached;
-    let mut warm = cached;
+    let mut warm = cached && (monitor || prefs && cfg.on(options::SCAN));
     let mut auto = false;
     let mut saved = cached;
     let mut menu = menu::Menu { open: None, row: 0 };
     let mut panel = 0usize;
     let mut feedback: &[u8] = b"";
     let mut search = true;
+    let mut scan = jobs::Job::new();
+    let mut find = jobs::Job::new();
+    let mut second = jobs::Job::new();
+    let mut pending = false;
+    let mut reload_delta = false;
+    let mut focus_list = false;
+    let mut resize: Option<(usize, usize, usize)> = None;
     let mut drag: Option<usize> = None;
+    let mut popup = actions::Popup::new();
+    let mut hover: Option<usize> = None;
+    let mut manual = false;
+    let mut submitted = [0; 1024];
     let mut help = false;
     let mut last = (0u32, usize::MAX);
     let mut events = [0; 2048];
     let mut digits = [0; 16];
     loop {
+        x.light = cfg.on(options::LIGHT);
+        if prefs {
+            for (i, v) in [
+                (20, status as u8),
+                (21, filters as u8),
+                (22, persist as u8),
+                (23, monitor as u8),
+                (24, button as u8),
+                (25, s.hidden as u8),
+                (26, s.case as u8),
+                (27, s.path_mode as u8),
+                (28, s.regex as u8),
+                (30, s.sort as u8),
+                (68, extension as u8),
+            ] {
+                if cfg.data[i] != v {
+                    cfg.data[i] = v;
+                    cfg.dirty = true
+                }
+            }
+            if cfg.on(options::RESTORE)
+                && cfg.dims() != (width, height)
+                && width >= 670
+                && height >= 450
+            {
+                cfg.set16(32, width);
+                cfg.set16(34, height)
+            }
+            cfg.save()
+        }
         let rows = (height.saturating_sub(173) / 27).clamp(1, PAGE);
         if reload {
-            if !auto {
-                x.rect(0, 0, width, height, BG);
-                x.label(
-                    20,
-                    38,
-                    b"NitroSearch Ultra Lite   /   Lendo pastas...",
-                    GREEN,
-                    50,
-                );
-                x.flush();
-            }
-            s.watch.reset(monitor);
-            s.build(&mut idx);
-            saved = persist && storage::save(&cache, s, &mut idx);
-            if s.watch.partial {
-                s.watch.due = storage::now() + 60000
-            }
-            reload = false;
-            search = true
+            s.watch.fan = fan && s.extra[0] == 0;
+            scan.scan(s, &mut idx, monitor, reload_delta);
+            reload_delta = false;
+            reload = false
         }
         if search {
-            s.prepare(&input);
-            s.selection.set(false);
-            s.selection.explicit = false;
-            s.results(&mut idx, 0, true);
+            find.cancel();
+            second.cancel();
+            pending = false;
+            if !cfg.on(options::MANUAL) {
+                manual = false
+            }
+            if !manual {
+                submitted = input
+            }
+            s.prepare(&submitted, &cfg);
+            if auto {
+                s.selection.set(false);
+                s.selection.explicit = false
+            }
             if !auto {
+                s.selection.set(false);
+                s.selection.explicit = false;
                 sel = 0;
                 top = 0;
             }
             auto = false;
             search = false;
-            last.1 = usize::MAX
+            last.1 = usize::MAX;
+            if cfg.on(options::HIDE) && submitted[0] == 0 {
+                s.hits = 0
+            } else if s.total > 6000 {
+                let parallel = s.sort == 0 && s.total > 30000 && s.query[0] != 0;
+                find.search(s, &mut idx, if parallel { 1 } else { 0 });
+                if parallel {
+                    second.search(s, &mut idx, 2)
+                }
+                s.hits = 0;
+                s.top = 0;
+            } else {
+                s.results(&mut idx, 0, true)
+            }
         }
         sel = sel.min(s.hits.saturating_sub(1));
         top = top.min(sel).max((sel + 1).saturating_sub(rows));
-        if top < s.top || top + rows > s.top + PAGE {
+        if s.hits > 0 && (top < s.top || top + rows > s.top + PAGE) {
             let offset = if top < s.top {
                 top.saturating_sub(PAGE - rows)
             } else {
@@ -1015,37 +1202,41 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                 width.saturating_sub(50) / 9,
             )
         }
-        let split = width * 34 / 100;
-        let wide = width >= 640;
-        let colsize = width.saturating_sub(237);
-        let coltime = width.saturating_sub(128);
-        let colext = colsize.saturating_sub(if extension { 72 } else { 0 });
-        let stop = if wide {
-            colext
-        } else {
-            width.saturating_sub(16)
-        };
-        for (id, xpos, t) in [
-            (1, 24, b"NOME".as_slice()),
-            (2, split, b"LOCAL"),
-            (3, colsize, b"TAMANHO"),
-            (4, coltime, b"MODIFICADO"),
-            (5, colext, b"EXT"),
-        ] {
-            if (id > 2 && !wide) || (id == 5 && !extension) {
+        let mut cols = [(0usize, 0usize, 0i8); 6];
+        let mut pos = 22;
+        let mut col = 0;
+        let total: usize = (0..6)
+            .filter(|i| cfg.on(64 + i))
+            .map(|i| cfg.data[48 + i].max(1) as usize)
+            .sum();
+        for &id in &cfg.data[40..46] {
+            let j = id as usize - 1;
+            if !cfg.on(64 + j) {
                 continue;
             }
-            let active = s.sort.abs() == id;
-            x.label(xpos, 135, t, if active { GREEN } else { DIM }, 11);
+            let w = width.saturating_sub(47) * cfg.data[48 + j].max(1) as usize / total;
+            cols[col] = (pos, w, id as i8);
+            col += 1;
+            x.rect(pos + w.saturating_sub(3), 122, 1, 15, DIM);
+            let active = s.sort.abs() == id as i8;
+            label(
+                &mut x,
+                pos,
+                135,
+                options::LABELS[j].as_bytes(),
+                if active { GREEN } else { DIM },
+                w.saturating_sub(16) / 9,
+            );
             if active {
                 x.label(
-                    xpos + t.len() * 9 + 3,
+                    pos + w.saturating_sub(15),
                     135,
                     if s.sort > 0 { b"^" } else { b"v" },
                     GREEN,
                     1,
                 )
             }
+            pos += w
         }
         for row in 0..rows.min(s.hits.saturating_sub(top)) {
             let i = top + row - s.top;
@@ -1061,55 +1252,63 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                 x.rect(16, y, 3, 27, GREEN)
             }
             let folder = s.types[i] == 1;
-            x.rect(
-                27,
-                y + 9,
-                if folder { 14 } else { 9 },
-                10,
-                if folder { 0xffce89 } else { 0x94bcfa },
-            );
-            if folder {
-                x.rect(27, y + 7, 6, 3, 0xffce89)
-            }
-            label(
-                &mut x,
-                51,
-                y + 19,
-                &path[cut + 1..],
-                FG,
-                split.saturating_sub(63) / 9,
-            );
-            label(
-                &mut x,
-                split,
-                y + 19,
-                if cut < s.root {
-                    b"."
-                } else {
-                    &path[s.root..cut]
-                },
-                DIM,
-                stop.saturating_sub(split + 12) / 9,
-            );
-            if wide {
-                if extension && !folder {
-                    let n = &path[cut + 1..];
-                    if let Some(j) = n.iter().rposition(|&c| c == 46) {
-                        label(&mut x, colext, y + 19, &n[j + 1..], DIM, 7)
+            let n = &path[cut + 1..];
+            for &(mut a, mut w, id) in &cols[..col] {
+                if id == 1 && cfg.on(options::ICONS) {
+                    let c = if folder { 0xffce89 } else { 0x94bcfa };
+                    x.rect(a + 5, y + 9, if folder { 14 } else { 9 }, 10, c);
+                    if folder {
+                        x.rect(a + 5, y + 7, 6, 3, c)
+                    }
+                    a += 25;
+                    w = w.saturating_sub(25)
+                }
+                let datebuf = date(s.times[i]);
+                let v: &[u8] = match id {
+                    1 => n,
+                    2 => &path[..cut.max(1)],
+                    3 if !folder => length(cfg.on(options::BINARY), s.sizes[i], &mut digits),
+                    4 => &datebuf,
+                    5 if !folder => n
+                        .iter()
+                        .rposition(|&c| c == 46)
+                        .map(|j| &n[j + 1..])
+                        .unwrap_or(b""),
+                    6 => mime::get(n, folder),
+                    _ => b"",
+                };
+                let cap = w.saturating_sub(10) / 9;
+                label(&mut x, a, y + 19, v, if id == 1 { FG } else { DIM }, cap);
+                let q = z(&s.query);
+                if id <= 2 && cfg.on(options::HILITE) && !q.is_empty() && v.is_ascii() {
+                    if let Some(i) = v
+                        .windows(q.len())
+                        .position(|part| part.eq_ignore_ascii_case(q))
+                    {
+                        if i < cap {
+                            label(
+                                &mut x,
+                                a + 9 * i,
+                                y + 19,
+                                &v[i..i + q.len()],
+                                GREEN,
+                                cap - i,
+                            )
+                        }
                     }
                 }
-                if !folder {
-                    x.label(colsize, y + 19, length(s.sizes[i], &mut digits), DIM, 11)
-                }
-                x.label(coltime, y + 19, &date(s.times[i]), DIM, 10);
             }
         }
         if s.hits == 0 {
             x.label(
                 28,
                 175,
-                if s.invalid {
-                    b"Expressao regular invalida ou muito longa"
+                if find.busy() || second.busy() {
+                    b"Pesquisando..."
+                } else if scan.busy() {
+                    b"Atualizando indice... Esc cancela"
+                } else if s.invalid {
+                    b"Consulta invalida ou muito longa"
                 } else {
                     b"Nenhum resultado"
                 },
@@ -1199,41 +1398,14 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             x.rect(right - 15, 143, 12, track, BAR);
             x.rect(right - 14, start, 10, thumb, GREEN)
         }
-        if help {
+        if help && panel == 16 {
+            cfg.draw(&mut x, width, height, monitor, persist, s.hidden)
+        } else if help {
             x.rect(0, 86, width, height.saturating_sub(116), BG);
             x.rect(18, 86, width.saturating_sub(36), 245, BAR);
             let lines: &[&str] = match panel {
-                16 => &[
-                    "Preferencias desta janela                  Clique na opcao para alternar",
-                    if monitor {
-                        "[x] Monitorar alteracoes (F6)"
-                    } else {
-                        "[ ] Monitorar alteracoes (F6)"
-                    },
-                    if persist {
-                        "[x] Salvar indice em disco (F7)"
-                    } else {
-                        "[ ] Salvar indice em disco (F7)"
-                    },
-                    if s.hidden {
-                        "[x] Mostrar ocultos"
-                    } else {
-                        "[ ] Mostrar ocultos"
-                    },
-                    if status {
-                        "[x] Barra de estado"
-                    } else {
-                        "[ ] Barra de estado"
-                    },
-                    if extension {
-                        "[x] Extensao"
-                    } else {
-                        "[ ] Extensao"
-                    },
-                    "Esc para voltar",
-                ],
                 43 => &[
-                    "NitroSearch Ultra Lite    0.5.0",
+                    "NitroSearch Ultra Lite    0.6.0",
                     "Busca local para Linux x86_64",
                     "Motor proprio em Rust sem std e interface X11.",
                     "F1 abre o guia. Esc volta para os resultados.",
@@ -1268,23 +1440,104 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             (23, s.hidden),
             (24, s.sort == 0),
             (25, extension),
+            (26, cfg.on(65)),
+            (27, cfg.on(69)),
+            (28, cfg.on(66)),
+            (29, cfg.on(67)),
             (30, s.path_mode),
             (31, s.case),
             (32, s.regex),
         ]
         .map(|(id, active)| if active { id } else { 100 });
-        menu.draw(&mut x, width, &marks, b"NitroSearch Ultra Lite");
+        menu.draw(
+            &mut x,
+            width,
+            &marks,
+            if scan.busy() {
+                b"Indexando... Esc"
+            } else if find.busy() || second.busy() {
+                b"Pesquisando..."
+            } else {
+                b"NitroSearch Ultra Lite"
+            },
+        );
+        if !help && menu.open.is_none() && cfg.on(options::HINT) {
+            if let Some(i) = hover {
+                if (s.top..s.top + PAGE).contains(&i) && i < s.hits {
+                    let path = z(&s.rows[s.offsets[i - s.top]..]);
+                    x.rect(12, height.saturating_sub(30), width, 30, BAR);
+                    label(
+                        &mut x,
+                        22,
+                        height.saturating_sub(10),
+                        path,
+                        FG,
+                        width.saturating_sub(40) / 9,
+                    )
+                }
+            }
+        }
+        popup.draw(&mut x, width, height);
         x.flush();
         if warm {
             warm = false;
-            if monitor {
-                s.watch.due = storage::now() + 1200;
+            if monitor || cfg.on(options::SCAN) {
+                s.watch.due = storage::now()
+                    + if cfg.on(options::SCAN) {
+                        1200
+                    } else {
+                        interval * 1000
+                    };
             }
         }
-        if s.watch.wait(x.fd, s.hidden) {
-            auto = true;
-            reload = true;
-            continue;
+        let signal = if find.busy() {
+            find.signal
+        } else {
+            second.signal
+        };
+        match s.watch.wait(x.fd, s.hidden, scan.signal, signal) {
+            1 => {
+                auto = true;
+                reload = true;
+                reload_delta = s.watch.can_patch();
+                continue;
+            }
+            2 => {
+                find.cancel();
+                second.cancel();
+                pending = false;
+                if scan.scanned(s, &mut idx) {
+                    saved = persist
+                        && s.extra[0] == 0
+                        && s.exclude[0] == 0
+                        && !s.onefs
+                        && storage::save(&cache, s, &mut idx);
+                    if monitor && (s.watch.partial || interval != 60) {
+                        s.watch.due = storage::now() + interval * 1000
+                    }
+                    auto = true;
+                    search = true;
+                } else {
+                    feedback = b"Falha ao atualizar indice"
+                }
+                continue;
+            }
+            3 => {
+                if find.busy() {
+                    if !find.results(s, false) {
+                        second.cancel();
+                        feedback = b"Falha na pesquisa"
+                    }
+                    pending = second.busy();
+                } else {
+                    if !second.results(s, pending) {
+                        feedback = b"Falha parcial na pesquisa"
+                    }
+                    pending = false
+                }
+                continue;
+            }
+            _ => (),
         }
         let n = read(x.fd, &mut events);
         if n <= 0 {
@@ -1308,13 +1561,144 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             } else {
                 k[0]
             };
+            if typ == 5 {
+                resize = None
+            }
+            if let (6, Some((id, origin, weight))) = (typ, resize) {
+                let delta = (word(ev, 24) as i16 as isize - origin as isize) * total as isize
+                    / width.max(1) as isize;
+                cfg.data[48 + id] = (weight as isize + delta).clamp(5, 99) as u8;
+                cfg.dirty = true;
+                continue;
+            }
+            if typ == 6 {
+                let b = word(ev, 26);
+                hover = if (143..143 + 27 * rows).contains(&b) {
+                    Some(top + (b - 143) / 27)
+                } else {
+                    None
+                }
+            } else if typ == 2 || typ == 4 {
+                hover = None
+            }
+            if popup.mode != 0 && matches!(typ, 2 | 4) && !(ctrl && keycode == 113) {
+                match popup.event(&mut x, s, e, ev, keycode) {
+                    1 => reload = true,
+                    2 => feedback = b"Falha ou item alterado",
+                    3 => feedback = b"Copiado",
+                    _ => (),
+                }
+                continue;
+            }
+            if !help && typ == 2 && menu.open.is_none() {
+                if ctrl && keycode == 102 {
+                    focus_list = false;
+                    input[0] = 0;
+                    manual = false;
+                    search = true;
+                    continue;
+                }
+                if keycode == 0xffc3 && word(ev, 28) & 1 != 0 {
+                    focus_list = !focus_list;
+                    feedback = if focus_list {
+                        b"Lista: Espaco para previa"
+                    } else {
+                        b"Pesquisa"
+                    };
+                    continue;
+                }
+                if keycode == 0xffc7 {
+                    x.minimize();
+                    continue;
+                }
+                if matches!(keycode, 0xff50..=0xff57) {
+                    focus_list = true
+                }
+                if (33..=126).contains(&keycode) && !ctrl {
+                    focus_list = false
+                }
+                let id = match keycode {
+                    0xffff => {
+                        if word(ev, 28) & 1 != 0 {
+                            12
+                        } else {
+                            11
+                        }
+                    }
+                    0xff0d if word(ev, 28) & 8 != 0 => 9,
+                    0xff67 => 13,
+                    32 if ctrl || focus_list => 10,
+                    _ => 0,
+                };
+                if id != 0 {
+                    popup.show(s, sel, 100, 145, width, height, id);
+                    continue;
+                }
+            }
+            if help && panel == 16 && matches!(typ, 2 | 4) && !(ctrl && keycode == 113) {
+                let res = cfg.event(ev, keycode, width, height);
+                extension = cfg.on(68);
+                match res {
+                    1 => search = true,
+                    2 | 7 => {
+                        if res == 7 {
+                            monitor = true;
+                            persist = true;
+                            s.hidden = false;
+                            s.case = false;
+                            s.path_mode = false;
+                            s.regex = false;
+                            s.sort = 0;
+                            filters = true;
+                            status = true;
+                            button = false
+                        }
+                        cfg.apply(s);
+                        interval = cfg.clock();
+                        fan = cfg.on(options::FAN);
+                        reload = true;
+                        search = true
+                    }
+                    3 => help = false,
+                    4 => {
+                        monitor = !monitor;
+                        reload = true
+                    }
+                    5 => {
+                        persist = !persist;
+                        reload = true
+                    }
+                    6 => {
+                        s.hidden = !s.hidden;
+                        reload = true
+                    }
+                    _ => (),
+                }
+                continue;
+            }
             let mut action = menu.event(ev, keycode, width);
+            if typ == 2
+                && keycode == 0xff1b
+                && !help
+                && (scan.busy() || find.busy() || second.busy())
+            {
+                action = Some(8)
+            }
+            if action == Some(8) {
+                scan.cancel();
+                find.cancel();
+                second.cancel();
+                s.watch.reset(false);
+                feedback = b"Cancelado. F5 para atualizar.";
+                continue;
+            }
             if typ == 4 && ev[1] == 3 && !help {
                 let y = word(ev, 26);
                 if (143..143 + 27 * rows).contains(&y) && top + (y - 143) / 27 < s.hits {
                     sel = top + (y - 143) / 27;
                     s.selection.explicit = false;
-                    menu.open = Some(1);
+                    menu.open = None;
+                    popup.show(s, sel, word(ev, 24), y, width, height, 13);
                     menu.row = 0;
                     continue;
                 }
@@ -1322,24 +1706,24 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             if typ == 4 && action.is_none() && ev[1] == 1 {
                 let a = word(ev, 24);
                 let b = word(ev, 26);
-                if help && panel == 16 && (126..266).contains(&b) {
-                    action = Some([4, 5, 23, 20, 25][(b - 126) / 28])
-                } else if !help && (116..143).contains(&b) {
-                    let key = if a < split {
-                        1
-                    } else if !wide || a < colext {
-                        2
-                    } else if a < colsize {
-                        5
-                    } else if a < coltime {
-                        3
-                    } else {
-                        4
+                if !help && (116..143).contains(&b) {
+                    if let Some(&(_, _, id)) = cols[..col]
+                        .iter()
+                        .find(|&&(x, w, _)| (x + w).abs_diff(a + 3) < 6)
+                    {
+                        let j = id as usize - 1;
+                        resize = Some((j, a, cfg.data[48 + j] as usize));
+                        continue;
+                    }
+                    let Some(key) = cols.iter().rev().find(|c| c.0 <= a && c.1 > 0).map(|c| c.2)
+                    else {
+                        continue;
                     };
                     s.sort = if s.sort == key { -key } else { key };
                     search = true;
                     continue;
                 } else if button && a >= right - 126 && (46..80).contains(&b) {
+                    manual = false;
                     search = true;
                     continue;
                 }
@@ -1355,6 +1739,10 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                 }
                 match id {
                     0 => {
+                        if prefs {
+                            run(e, &[b"/proc/self/exe\0"], false);
+                            continue;
+                        }
                         let mut root = [0; 4096];
                         put(&mut root, &s.path[..s.root]);
                         let mut arg = [0; 1040];
@@ -1449,7 +1837,11 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                         s.sort = 0;
                         search = true
                     }
-                    25 => extension = !extension,
+                    25 => {
+                        extension = !extension;
+                        cfg.toggle(68)
+                    }
+                    26..=29 => cfg.toggle(64 + [1, 5, 2, 3][id - 26]),
                     30 => {
                         s.path_mode = !s.path_mode;
                         search = true
@@ -1463,6 +1855,7 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                         search = true
                     }
                     33 => {
+                        manual = false;
                         input[0] = 0;
                         search = true
                     }
@@ -1519,6 +1912,9 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                     4 => {
                         let a = word(ev, 24);
                         let b = word(ev, 26);
+                        if (46..80).contains(&b) {
+                            focus_list = false
+                        }
                         if help {
                             help = false;
                             continue;
@@ -1562,8 +1958,15 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                             }
                             1 if b < 37 && a >= right - 138 => 0xffc2,
                             1 if (143..143 + 27 * rows).contains(&b) => {
+                                focus_list = true;
                                 let pos = top + (b - 143) / 27;
                                 if pos >= s.hits {
+                                    continue;
+                                }
+                                if word(ev, 28) & 1 != 0 {
+                                    s.selection.set(false);
+                                    s.selection.range = (sel.min(pos), sel.max(pos) + 1);
+                                    sel = pos;
                                     continue;
                                 }
                                 if ctrl {
@@ -1582,7 +1985,11 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                                 let time = long(ev, 4);
                                 let open = last.1 == pos && time.wrapping_sub(last.0) < 380;
                                 last = (time, pos);
-                                if open {
+                                if open || cfg.on(options::CLICK) {
+                                    ctrl |= cfg.on(options::DOUBLE)
+                                        && cols
+                                            .iter()
+                                            .any(|&(l, w, id)| id == 2 && (l..l + w).contains(&a));
                                     0xff0d
                                 } else {
                                     continue;
@@ -1610,8 +2017,13 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
             match key {
                 0xff1b => {
                     if l == 0 {
+                        if cfg.on(options::ESC) {
+                            x.minimize();
+                            continue;
+                        }
                         quit(0)
                     }
+                    manual = false;
                     input[0] = 0;
                     search = true
                 }
@@ -1621,7 +2033,8 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                         n -= 1
                     }
                     input[n] = 0;
-                    search = true
+                    manual = cfg.on(options::MANUAL);
+                    search = !manual
                 }
                 0xffc2 => reload = true,
                 104 if ctrl => {
@@ -1638,6 +2051,10 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                 0xff56 => sel += rows,
                 0xff50 => sel = 0,
                 0xff57 => sel = s.hits.saturating_sub(1),
+                0xff0d | 0xff8d if manual => {
+                    manual = false;
+                    search = true
+                }
                 0xff0d | 0xff8d
                     if !search
                         && !reload
@@ -1650,7 +2067,23 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                         let cut = z(&path).iter().rposition(|&b| b == 47).unwrap();
                         path[cut.max(1)] = 0
                     }
-                    run(e, &[b"/usr/bin/xdg-open\0", &path], false);
+                    let mut st = [0u64; 18];
+                    if cfg.on(options::LAUNCH)
+                        && sys(6, p(&path), st.as_mut_ptr() as usize, 0) == 0
+                        && st[3] & 0xf012 == 0x8000
+                        && (st[3] >> 32 == sys(102, 0, 0, 0) as u64 || st[3] >> 32 == 0)
+                        && z(&path).ends_with(b".desktop")
+                        && sys(21, p(&path), 1, 0) == 0
+                    {
+                        run(e, &[b"/usr/bin/gio\0", b"launch\0", &path], false);
+                    } else {
+                        run(e, &[b"/usr/bin/xdg-open\0", &path], false);
+                    }
+                    match cfg.data[12] {
+                        1 => x.minimize(),
+                        2 => quit(0),
+                        _ => (),
+                    }
                 }
                 32..=126 | 160..=255 if !ctrl && l + 2 < input.len() => {
                     let n = char::from_u32(key)
@@ -1658,11 +2091,14 @@ unsafe extern "C" fn start(stack: *const usize) -> ! {
                         .encode_utf8(&mut input[l..])
                         .len();
                     input[l + n] = 0;
-                    search = true
+                    manual = cfg.on(options::MANUAL);
+                    search = !manual
                 }
                 _ => (),
             }
         }
-        while sys(61, usize::MAX, 0, 1) > 0 {}
+        if !scan.busy() && !find.busy() && !second.busy() {
+            while sys(61, usize::MAX, 0, 1) > 0 {}
+        }
     }
 }

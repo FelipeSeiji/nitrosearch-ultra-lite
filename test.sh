@@ -46,3 +46,29 @@ buscar --sort=-name -q ext:bin > "$t/ordenado"
 cmp "$t/esperado" "$t/ordenado"
 test "$(buscar -q 'regex:^registro-\d+\.bin$' | wc -l)" -eq 3200
 echo '9 verificações de regex, exclusão e ordenação passaram.'
+mkdir "$t/vazia"
+test "$(buscar -q '(relatorio OR ata) ext:pdf')" = "$pdf"
+test "$(buscar -q 'size:1kb..3kb ext:pdf')" = "$pdf"
+test "$(buscar -q 'dm:today ext:txt')" = "$t/Relatorio.txt"
+test "$(buscar -q 'folder: empty:')" = "$t/vazia"
+test "$(buscar -q 'folder: childfilecount:3200')" = "$t/lote"
+test "$(buscar -q 'contenttype:application/pdf')" = "$pdf"
+test "$(buscar -q 'regex:^relat.* ext:pdf')" = "$pdf"
+test "$(buscar -q '"relatorio final"')" = "$pdf"
+test -z "$(buscar '--exclude=*.PDF' -q ext:pdf)"
+test -z "$(buscar '--exclude=regex:^Doc' -q ext:pdf)"
+test "$(buscar --one-file-system --sort=type --roots="$t/Documentos;$t/lote|local" -q ext:pdf)" = "$pdf"
+echo '11 verificações de consultas avançadas e pastas passaram.'
+test "$(buscar --regex -q '^registro-[0-9]{3}\.bin$' | wc -l)" -eq 900
+test "$(buscar --regex -q '^registro-(1|2){1,2}\.bin$' | wc -l)" -eq 6
+test "$(buscar --regex -q '^registro-1{2,}\.bin$' | wc -l)" -eq 3
+if buscar --regex -q 'x{9,3}' 2>/dev/null; then exit 1; fi
+echo '4 verificações de repetição passaram.'
+touch "$t/ΑΘΗΝΑ.txt"
+test "$(buscar -q 'αθηνα')" = "$t/ΑΘΗΝΑ.txt"
+echo 'Verificação de minúsculas em grego passou.'
+touch "$t/sem-sufixo"
+test "$(buscar -q 'ext: sem-sufixo')" = "$t/sem-sufixo"
+test "$(buscar -q 'folder:(nofolderonly:sem-sufixo)')" = "$t/sem-sufixo"
+test "$(buscar -q 'file:(nofilesonly:vazia)')" = "$t/vazia"
+echo '3 verificações de extensão e modificadores passaram.'

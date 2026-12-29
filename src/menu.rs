@@ -11,6 +11,7 @@ pub const ITEMS: [&[&[u8]]; 5] = [
         b"\xcdndice persistente          F7",
         b"Fechar janela           Ctrl+W",
         b"Sair                    Ctrl+Q",
+        b"Cancelar atualiza\xe7\xe3o       Esc",
     ],
     &[
         b"Copiar                  Ctrl+C",
@@ -28,6 +29,10 @@ pub const ITEMS: [&[&[u8]]; 5] = [
         b"Arquivos ocultos        Ctrl+H",
         b"Ordem original",
         b"Coluna de extens\xe3o",
+        b"Coluna de local",
+        b"Coluna de tipo",
+        b"Coluna de tamanho",
+        b"Coluna de data",
     ],
     &[
         b"Pesquisar no caminho    Ctrl+L",

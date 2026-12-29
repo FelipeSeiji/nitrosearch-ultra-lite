@@ -73,6 +73,7 @@ fn compare(a: &[u8], b: &[u8], key: i8) -> Ordering {
         2 => d.cmp(e),
         3 => bytes(a).cmp(&bytes(b)),
         4 => time(a).cmp(&time(b)),
+        6 => super::mime::get(n, a[2] == 1).cmp(super::mime::get(m, b[2] == 1)),
         5 => ext(n).cmp(ext(m)),
         _ => Ordering::Equal,
     }
@@ -220,5 +221,29 @@ impl Sort {
                 s.display(i, d, n, a[2], bytes(&a), time(&a))
             }
         }
+    }
+}
+impl Sort {
+    pub fn fresh_worker(&mut self) {
+        self.initialized = false
+    }
+    pub fn export(&mut self, to: usize) {
+        let f = &mut self.files[self.src];
+        f.rewind(false);
+        loop {
+            let n = call(40, to, f.fd, 0, 1 << 24, 0);
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                quit(1)
+            }
+        }
+    }
+    pub fn import(&mut self, fd: &mut usize) {
+        if !self.initialized {
+            self.start(1)
+        }
+        core::mem::swap(&mut self.files[self.src].fd, fd);
     }
 }

@@ -172,6 +172,11 @@ pub fn now() -> usize {
     t[0] * 1000 + t[1] / 1000000
 }
 pub struct Watch {
+    pub ids: [usize; 512],
+    pub offsets: [usize; 512],
+    pub dirty: usize,
+    pub full: bool,
+    pub fan: bool,
     pub fd: isize,
     pub count: usize,
     pub partial: bool,
@@ -180,6 +185,11 @@ pub struct Watch {
 impl Watch {
     pub const fn new() -> Self {
         Self {
+            ids: [0; 512],
+            offsets: [0; 512],
+            dirty: 0,
+            full: false,
+            fan: false,
             fd: -1,
             count: 0,
             partial: false,
@@ -190,13 +200,33 @@ impl Watch {
         if self.fd >= 0 {
             sys(3, self.fd as usize, 0, 0);
         }
+        let want_fan = self.fan;
         *self = Self::new();
         if enabled {
-            self.fd = sys(294, 0x80800, 0, 0);
+            if want_fan {
+                self.fd = sys(300, 0x1 | 0x2 | 0x200 | 0x400 | 0x800, 0x80000, 0);
+                self.fan = self.fd >= 0;
+                if self.fan
+                    && call(
+                        301,
+                        self.fd as usize,
+                        1,
+                        0x08000fcc,
+                        (-100isize) as usize,
+                        p(b".\0"),
+                    ) < 0
+                {
+                    sys(3, self.fd as usize, 0, 0);
+                    self.fan = false
+                }
+            }
+            if !self.fan {
+                self.fd = sys(294, 0x80800, 0, 0);
+            }
             self.partial = self.fd < 0
         }
     }
-    pub fn add(&mut self, path: &[u8]) {
+    pub fn add(&mut self, path: &[u8], idx: &Index) {
         if self.fd < 0 {
             return;
         }
@@ -204,27 +234,45 @@ impl Watch {
             self.partial = true;
             return;
         }
-        if sys(254, self.fd as usize, p(path), 0x01000fcc) < 0 {
+        let id = if self.fan {
+            call(
+                301,
+                self.fd as usize,
+                1,
+                0x08000fcc,
+                (-100isize) as usize,
+                p(path),
+            )
+        } else {
+            sys(254, self.fd as usize, p(path), 0x01000fcc)
+        };
+        if id < 0 {
             self.partial = true
         } else {
+            self.ids[self.count] = id as usize;
+            self.offsets[self.count] = idx.written();
             self.count += 1
         }
     }
-    pub fn wait(&mut self, x: usize, hidden: bool) -> bool {
+    pub fn can_patch(&self) -> bool {
+        !self.full && self.dirty != 0 && !self.fan
+    }
+    pub fn wait(&mut self, x: usize, hidden: bool, scan: isize, job: isize) -> usize {
         loop {
-            let mut poll = [x as u64 | (1 << 32), self.fd as u32 as u64 | (1 << 32)];
+            let watched = if scan >= 0 { -1 } else { self.fd };
+            let mut poll = [x as isize, watched, scan, job].map(|f| f as u32 as u64 | (1 << 32));
             let now = now();
             if self.due != 0 && now >= self.due {
-                return true;
+                return 1;
             }
             let timeout = if self.due == 0 {
                 usize::MAX
             } else {
                 self.due - now
             };
-            let r = sys(7, poll.as_mut_ptr() as usize, 2, timeout);
+            let r = sys(7, poll.as_mut_ptr() as usize, 4, timeout);
             if r == 0 {
-                return true;
+                return 1;
             }
             if r < 0 {
                 if r == -4 {
@@ -232,12 +280,23 @@ impl Watch {
                 }
                 quit(1)
             }
+            if poll[2] >> 48 != 0 {
+                return 2;
+            }
+            if poll[3] >> 48 != 0 {
+                return 3;
+            }
             if poll[1] >> 48 != 0 {
                 let mut buf = [0u8; 4096];
                 for _ in 0..32 {
                     let n = read(self.fd as usize, &mut buf);
                     if n <= 0 {
                         break;
+                    }
+                    if self.fan {
+                        self.full = true;
+                        self.due = now + 650;
+                        continue;
                     }
                     let mut i = 0;
                     while i + 16 <= n as usize {
@@ -247,6 +306,15 @@ impl Watch {
                             && (hidden || !name.starts_with(b"."))
                             && !(name.starts_with(b"#") && name[1..].iter().all(u8::is_ascii_digit))
                         {
+                            let wd = long(&buf, i) as usize;
+                            let mask = long(&buf, i + 4);
+                            if mask & 0x4000cc00 != 0
+                                || wd == 0xffffffff
+                                || self.dirty != 0 && wd != self.dirty
+                            {
+                                self.full = true
+                            }
+                            self.dirty = wd;
                             let deadline = now + 650;
                             if self.due == 0 || deadline < self.due {
                                 self.due = deadline
@@ -257,7 +325,7 @@ impl Watch {
                 }
             }
             if poll[0] >> 48 != 0 {
-                return false;
+                return 0;
             }
         }
     }

@@ -31,6 +31,17 @@ struct Parser<'a> {
     i: usize,
 }
 impl Parser<'_> {
+    fn decimal(&mut self) -> Option<usize> {
+        let i = self.i;
+        let mut n = 0;
+        while self.peek().is_ascii_digit() {
+            n = n * 10 + (self.take()? - 48) as usize;
+            if n > MAX {
+                return None;
+            }
+        }
+        (i != self.i).then_some(n)
+    }
     fn take(&mut self) -> Option<u8> {
         let b = *self.s.get(self.i)?;
         self.i += 1;
@@ -117,6 +128,7 @@ impl Pattern {
         loop {
             let mut seq: Option<Edge> = None;
             while !matches!(p.peek(), 0 | 41 | 124) {
+                let first = self.n;
                 let mut part = if p.peek() == 40 {
                     p.i += 1;
                     let e = self.parse(p, depth + 1)?;
@@ -129,7 +141,57 @@ impl Pattern {
                     Edge { start: i, end: i }
                 };
                 let q = p.peek();
-                if matches!(q, 42 | 43 | 63) {
+                if q == 123 {
+                    p.i += 1;
+                    let min = p.decimal()?;
+                    let max = if p.peek() == 44 {
+                        p.i += 1;
+                        if p.peek() == 125 {
+                            None
+                        } else {
+                            Some(p.decimal()?)
+                        }
+                    } else {
+                        Some(min)
+                    };
+                    if p.take()? != 125 || max.is_some_and(|m| m < min) {
+                        return None;
+                    }
+                    let last = self.n;
+                    let begin = self.push(Op::Jump, 0)?;
+                    let mut tail = begin;
+                    // Keep a pristine template while connecting the copies.
+                    for k in 0..max.unwrap_or(min + 1) {
+                        let delta = (self.n - first) as u16;
+                        for j in first..last {
+                            let mut v = self.nodes[j];
+                            if v.next != 0 {
+                                v.next += delta
+                            }
+                            if let Op::Split(ref mut dest) = v.op {
+                                *dest += delta
+                            }
+                            self.push(v.op, v.next)?;
+                        }
+                        let start = part.start + delta;
+                        let end = part.end + delta;
+                        if k < min {
+                            self.nodes[tail as usize].next = start;
+                            tail = end
+                        } else {
+                            let exit = self.push(Op::Jump, 0)?;
+                            let branch = self.push(Op::Split(start), exit)?;
+                            self.nodes[tail as usize].next = branch;
+                            self.nodes[end as usize].next =
+                                if max.is_none() { branch } else { exit };
+                            tail = exit
+                        }
+                    }
+                    part = Edge {
+                        start: begin,
+                        end: tail,
+                    };
+                } else if matches!(q, 42 | 43 | 63) {
                     p.i += 1;
                     let join = self.push(Op::Jump, 0)?;
                     let branch = self.push(Op::Split(part.start), join)?;

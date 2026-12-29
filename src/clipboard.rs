@@ -1,6 +1,7 @@
 use super::*;
 pub struct Selection {
     pub all: bool,
+    pub range: (usize, usize),
     pub explicit: bool,
     n: usize,
     exceptions: [usize; 512],
@@ -9,18 +10,22 @@ impl Selection {
     pub const fn new() -> Self {
         Self {
             all: false,
+            range: (0, 0),
             explicit: false,
             n: 0,
             exceptions: [0; 512],
         }
     }
     pub fn set(&mut self, all: bool) {
+        self.range = (0, 0);
         self.all = all;
         self.explicit = true;
         self.n = 0
     }
     pub fn has(&self, i: usize) -> bool {
-        self.all ^ self.exceptions[..self.n].contains(&i)
+        self.all
+            ^ (self.range.0..self.range.1).contains(&i)
+            ^ self.exceptions[..self.n].contains(&i)
     }
     pub fn toggle(&mut self, i: usize) {
         if let Some(j) = self.exceptions[..self.n].iter().position(|&k| i == k) {
@@ -32,10 +37,21 @@ impl Selection {
         }
     }
     pub fn count(&self, n: usize) -> usize {
+        let (a, b) = self.range;
+        let mut k = b.min(n) - a.min(n);
+        for &i in &self.exceptions[..self.n] {
+            if i < n {
+                if (a..b).contains(&i) {
+                    k -= 1
+                } else {
+                    k += 1
+                }
+            }
+        }
         if self.all {
-            n.saturating_sub(self.n)
+            n - k
         } else {
-            self.n
+            k
         }
     }
 }
